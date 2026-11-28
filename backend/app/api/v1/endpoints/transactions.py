@@ -84,6 +84,79 @@ def _apply_inventory(db: Session, transaction: Transaction, business_id: int):
                 db.add(mv)
 
 
+def _reverse_inventory(db: Session, transaction: Transaction, business_id: int):
+    """Apply compensating inventory movements for every movement tied to a transaction.
+
+    Movement history is retained. Repeated reversals are safe because compensating
+    movements are included in the net quantity for the source transaction.
+    """
+    movements = db.query(InventoryMovement).filter(
+        InventoryMovement.business_id == business_id,
+        InventoryMovement.source_transaction_id == transaction.id,
+    ).all()
+
+    product_deltas = {}
+    material_deltas = {}
+    for movement in movements:
+        inverse_quantity = -(movement.quantity or Decimal("0"))
+        if movement.product_id:
+            product_deltas[movement.product_id] = (
+                product_deltas.get(movement.product_id, Decimal("0")) + inverse_quantity
+            )
+        if movement.raw_material_id:
+            material_deltas[movement.raw_material_id] = (
+                material_deltas.get(movement.raw_material_id, Decimal("0")) + inverse_quantity
+            )
+
+    for product_id, delta in product_deltas.items():
+        if not delta:
+            continue
+        product = db.query(Product).filter(
+            Product.id == product_id, Product.business_id == business_id
+        ).first()
+        if product:
+            if product.stock_quantity + delta < 0:
+                raise HTTPException(
+                    409,
+                    f"Cannot reverse transaction #{transaction.id}: "
+                    f"{product.name} stock has already been consumed",
+                )
+            product.stock_quantity += delta
+            db.add(InventoryMovement(
+                business_id=business_id,
+                product_id=product_id,
+                movement_type="ADJUSTMENT",
+                quantity=delta,
+                reason=f"Reversal of transaction #{transaction.id}",
+                source_transaction_id=transaction.id,
+                movement_date=datetime.utcnow(),
+            ))
+
+    for material_id, delta in material_deltas.items():
+        if not delta:
+            continue
+        material = db.query(RawMaterial).filter(
+            RawMaterial.id == material_id, RawMaterial.business_id == business_id
+        ).first()
+        if material:
+            if material.stock_quantity + delta < 0:
+                raise HTTPException(
+                    409,
+                    f"Cannot reverse transaction #{transaction.id}: "
+                    f"{material.name} stock has already been consumed",
+                )
+            material.stock_quantity += delta
+            db.add(InventoryMovement(
+                business_id=business_id,
+                raw_material_id=material_id,
+                movement_type="ADJUSTMENT",
+                quantity=delta,
+                reason=f"Reversal of transaction #{transaction.id}",
+                source_transaction_id=transaction.id,
+                movement_date=datetime.utcnow(),
+            ))
+
+
 def _update_customer_balance(
     db: Session, transaction: Transaction, business_id: int, reverse: bool = False
 ):
@@ -105,9 +178,9 @@ def _update_customer_balance(
         if reverse:
             customer.outstanding_balance += transaction.total_amount
         else:
+            # Preserve overpayments as a negative balance (customer advance).
+            # This makes the operation exactly reversible on edit/delete.
             customer.outstanding_balance -= transaction.total_amount
-            if customer.outstanding_balance < 0:
-                customer.outstanding_balance = Decimal("0")
 
 
 @router.post("/", response_model=TransactionOut, status_code=201)
@@ -235,11 +308,19 @@ def update_transaction(
     ).first()
     if not tx:
         raise HTTPException(404, "Transaction not found")
-    for k, v in payload.model_dump(exclude_unset=True).items():
-        setattr(tx, k, v)
-    db.commit()
-    db.refresh(tx)
-    return tx
+    try:
+        # Reverse the old customer-ledger effect before applying edited values.
+        _update_customer_balance(db, tx, business_id, reverse=True)
+        for k, v in payload.model_dump(exclude_unset=True).items():
+            setattr(tx, k, v)
+        db.flush()
+        _update_customer_balance(db, tx, business_id)
+        db.commit()
+        db.refresh(tx)
+        return tx
+    except Exception:
+        db.rollback()
+        raise
 
 
 @router.delete("/{transaction_id}", status_code=204)
@@ -262,5 +343,12 @@ def delete_transaction(
     ).first()
     if not tx:
         raise HTTPException(404, "Transaction not found")
-    tx.is_deleted = True
-    db.commit()
+    try:
+        # Soft deletion must also reverse every side effect of the transaction.
+        _reverse_inventory(db, tx, business_id)
+        _update_customer_balance(db, tx, business_id, reverse=True)
+        tx.is_deleted = True
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
